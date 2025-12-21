@@ -226,6 +226,76 @@ def plot_labels(
     return image
 
 
+def show_labels_with_legend(
+    labels,
+    filename=None,
+    cmap=None,
+    white_background=True,
+    transparent_background=False,
+    interlace=False,
+    reverse=False,
+    max_legend_items=30,
+    legend_title="labels",
+    legend_loc="upper left",
+    legend_outside=True,
+):
+    # make the RGBA image exactly the way your function does
+    img = plot_labels(
+        labels=labels,
+        filename=None,  # don't save here; we handle saving after plotting
+        cmap=cmap,
+        white_background=white_background,
+        transparent_background=transparent_background,
+        interlace=interlace,
+        reverse=reverse,
+    )
+
+    fig, ax = plt.subplots(1, 1, figsize=(6, 6))
+    ax.imshow(img)
+    ax.axis("off")
+
+    # build legend for non-negative labels
+    uniq = np.unique(labels)
+    uniq = uniq[uniq >= 0]
+
+    # avoid a giant legend
+    if len(uniq) > max_legend_items:
+        uniq = uniq[:max_legend_items]
+
+    handles = []
+    for lid in uniq:
+        coords = np.argwhere(labels == lid)
+        if coords.size == 0:
+            continue
+        r, c = coords[0]
+        rgb = img[r, c, :3] / 255.0
+        handles.append(Patch(facecolor=rgb, edgecolor="none", label=str(int(lid))))
+
+    if handles:
+        if legend_outside:
+            ax.legend(
+                handles=handles,
+                title=legend_title,
+                loc=legend_loc,
+                bbox_to_anchor=(1.02, 1),
+                borderaxespad=0.0,
+                frameon=False,
+            )
+            plt.tight_layout()
+        else:
+            ax.legend(
+                handles=handles,
+                title=legend_title,
+                loc=legend_loc,
+                frameon=False,
+            )
+
+    if filename is not None:
+        fig.savefig(filename, dpi=200, bbox_inches="tight")
+
+    return fig, ax, img
+
+
 def plot_embeddings(embeddings, prefix, groups=None, same_color_scale=True):
     if groups is None:
         groups = embeddings.keys()

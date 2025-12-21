@@ -8,6 +8,7 @@ import torch
 from einops import rearrange, reduce, repeat
 from MSI_utils import load_pickle, save_pickle, join, load_image
 from torchvision import transforms
+import torch.nn.functional as F
 import timm
 import numpy as np
 from PIL import Image
@@ -17,23 +18,64 @@ from typing import Any, Callable, Dict, Optional, Set, Tuple, Type, Union, List
 import pickle
 
 
+# class PatchDataset(Dataset):
+#     def __init__(self, image, patch_size=16, stride=16):
+#         self.image = image
+#         self.patch_size = patch_size
+#         self.stride = stride
+#         self.transform = transforms.Compose(
+#          [
+#           transforms.Resize(224),
+#           transforms.CenterCrop(224),
+#           transforms.ToTensor(),
+#           transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+#          ]
+#         )
+        
+#         self.shape_ori = np.array(image.shape[:2])
+#         #self.num_patches = ((self.shape_ori - patch_size) // stride + 1)
+#         self.num_patches = ((self.shape_ori + patch_size -1) // stride)
+#         self.total_patches = self.num_patches[0] * self.num_patches[1]
+
+#     def __len__(self):
+#         return self.total_patches
+
+#     def __getitem__(self, idx):
+#         i = (idx // self.num_patches[1]) * self.stride
+#         j = (idx % self.num_patches[1]) * self.stride
+        
+#         # Extract 224x224 patch centered on the 14x14 patch
+#         center_i, center_j = i + 8, j + 8
+#         start_i, start_j = max(0, center_i - 112), max(0, center_j - 112)
+#         end_i, end_j = min(self.shape_ori[0], center_i + 112), min(self.shape_ori[1], center_j + 112)
+        
+#         patch = self.image[start_i:end_i, start_j:end_j]
+        
+#         # Pad if necessary to ensure 224x224 size
+#         if patch.shape[0] < 224 or patch.shape[1] < 224:
+#             padded_patch = np.zeros((224, 224, 3), dtype=patch.dtype)
+#             padded_patch[(224-patch.shape[0])//2:(224-patch.shape[0])//2+patch.shape[0], 
+#                          (224-patch.shape[1])//2:(224-patch.shape[1])//2+patch.shape[1]] = patch
+#             patch = padded_patch
+        
+#         patch = Image.fromarray(patch.astype('uint8')).convert('RGB')
+#         return self.transform(patch), (i, j)
+
+
+# faster modification, avoid doing PIL conversion
 class PatchDataset(Dataset):
     def __init__(self, image, patch_size=16, stride=16):
-        self.image = image
+        self.image = image  # Keep as numpy array (H, W, 3)
         self.patch_size = patch_size
         self.stride = stride
-        self.transform = transforms.Compose(
-         [
-          transforms.Resize(224),
-          transforms.CenterCrop(224),
-          transforms.ToTensor(),
-          transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
-         ]
-        )
         
+        # Pre-calculate normalization constants as tensors for speed
+        # ImageNet stats
+        self.mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
+        self.std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+
         self.shape_ori = np.array(image.shape[:2])
-        #self.num_patches = ((self.shape_ori - patch_size) // stride + 1)
-        self.num_patches = ((self.shape_ori + patch_size -1) // stride)
+        self.num_patches = ((self.shape_ori + patch_size - 1) // stride)
         self.total_patches = self.num_patches[0] * self.num_patches[1]
 
     def __len__(self):
@@ -48,17 +90,26 @@ class PatchDataset(Dataset):
         start_i, start_j = max(0, center_i - 112), max(0, center_j - 112)
         end_i, end_j = min(self.shape_ori[0], center_i + 112), min(self.shape_ori[1], center_j + 112)
         
+        # 1. Slice Numpy Array
         patch = self.image[start_i:end_i, start_j:end_j]
         
-        # Pad if necessary to ensure 224x224 size
-        if patch.shape[0] < 224 or patch.shape[1] < 224:
-            padded_patch = np.zeros((224, 224, 3), dtype=patch.dtype)
-            padded_patch[(224-patch.shape[0])//2:(224-patch.shape[0])//2+patch.shape[0], 
-                         (224-patch.shape[1])//2:(224-patch.shape[1])//2+patch.shape[1]] = patch
-            patch = padded_patch
+        # 2. Convert to Tensor immediately (normalize to 0-1)
+        # Shape becomes (H, W, C) -> (C, H, W)
+        patch_t = torch.from_numpy(patch).float().permute(2, 0, 1) / 255.0
         
-        patch = Image.fromarray(patch.astype('uint8')).convert('RGB')
-        return self.transform(patch), (i, j)
+        # 3. Pad if necessary (using fast PyTorch padding)
+        _, h, w = patch_t.shape
+        if h < 224 or w < 224:
+            pad_h = 224 - h
+            pad_w = 224 - w
+            # Padding format: (left, right, top, bottom)
+            padding = (pad_w//2, pad_w - pad_w//2, pad_h//2, pad_h - pad_h//2)
+            patch_t = F.pad(patch_t, padding, value=0)
+            
+        # 4. Normalize (using pre-calculated tensors)
+        patch_t = (patch_t - self.mean) / self.std
+        
+        return patch_t, (i, j)
 
 
 
@@ -162,18 +213,24 @@ def main():
     device = torch.device(args.device)
     model = model.to(device)
     model.eval()
+    try:
+        print("Compiling model...")
+        model = torch.compile(model)
+    except Exception as e:
+        print(f"Could not compile model (old PyTorch version?): {e}")
     
     
     # 3. Get super-pixel level embeddings 
     patch_embeddings = []
 
-    for batch_idx, (patches, positions) in enumerate(tqdm.tqdm(dataloader, total=len(dataloader))):
-        patches = patches.to(device, non_blocking=True)
-    
-        cls_batch, center_batch = extract_features(model, patches)  # [B, 1536]  (CLS), [B, 1536]  (center token)
+    with torch.cuda.amp.autocast(dtype=torch.float16):
+        for batch_idx, (patches, positions) in enumerate(tqdm.tqdm(dataloader, total=len(dataloader))):
+            patches = patches.to(device, non_blocking=True)
         
-        combined     = torch.cat([cls_batch, center_batch], dim=1)  # [B, 3072]
-        patch_embeddings.append(combined.cpu().numpy())
+            cls_batch, center_batch = extract_features(model, patches) 
+        
+            combined = torch.cat([cls_batch, center_batch], dim=1)  # [B, 3072]
+            patch_embeddings.append(combined.cpu().numpy())
         
         
     emb = np.concatenate(patch_embeddings, axis=0)

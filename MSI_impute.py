@@ -494,7 +494,8 @@ def predict(
                 predict_single_out(mod, z, idx_grp, name_grp, y_ran)
                 for mod, z in zip(model_states, z_states)], 0)
             for z_states in z_states_batches])
-        for i, name in enumerate(name_grp):
+        # save all gene's individual pickle
+        for i, name in enumerate(name_grp): 
             save_pickle(y_grp[..., i], f'{prefix}cnts-super/{name}.pickle')
 
 

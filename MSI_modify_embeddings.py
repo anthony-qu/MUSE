@@ -9,6 +9,7 @@ from MSI_utils import save_pickle
 def get_args():
     p = argparse.ArgumentParser()
     p.add_argument("prefix", help="Path to a sample folder ending with /")
+    p.add_argument("output_path", help="Path to Integrator output")
     return p.parse_args()
 
 
@@ -65,7 +66,7 @@ def main():
     np.random.seed(537)
     torch.manual_seed(537)
 
-    image_model_path = "./Integrate/MSI_image_net.pt"
+    image_model_path = os.path.join(args.output_path, "MSI_image_net.pt")
     with open(f"{args.prefix}embeddings_hist_rgb.pickle", "rb") as f:
         emb_raw = pickle.load(f)
     emb = {
